@@ -2,6 +2,7 @@ package deej
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,17 @@ type SerialIO struct {
 type SliderMoveEvent struct {
 	SliderID     int
 	PercentValue float32
+}
+
+type IncomingUnknownMessage struct {
+	Type string
+}
+
+type IncomingVolumeUpdate struct {
+	Type     string
+	Delta    int32
+	Absolute int32
+	Id       string
 }
 
 var expectedLinePattern = regexp.MustCompile(`^\d{1,4}(\|\d{1,4})*\r\n$`)
@@ -110,20 +122,35 @@ func (sio *SerialIO) Start() error {
 	namedLogger.Infow("Connected", "conn", sio.conn)
 	sio.connected = true
 
-	// read lines or await a stop
+	// read bytes or await stop
 	go func() {
 		connReader := bufio.NewReader(sio.conn)
-		lineChannel := sio.readLine(namedLogger, connReader)
+		bytesChannel := sio.readBytes(namedLogger, connReader)
 
 		for {
 			select {
 			case <-sio.stopChannel:
 				sio.close(namedLogger)
-			case line := <-lineChannel:
-				sio.handleLine(namedLogger, line)
+			case bytes := <-bytesChannel:
+				sio.handleBytes(namedLogger, bytes)
 			}
 		}
 	}()
+
+	// read lines or await a stop
+	// go func() {
+	// 	connReader := bufio.NewReader(sio.conn)
+	// 	lineChannel := sio.readLine(namedLogger, connReader)
+
+	// 	for {
+	// 		select {
+	// 		case <-sio.stopChannel:
+	// 			sio.close(namedLogger)
+	// 		case line := <-lineChannel:
+	// 			sio.handleLine(namedLogger, line)
+	// 		}
+	// 	}
+	// }()
 
 	return nil
 }
@@ -199,6 +226,34 @@ func (sio *SerialIO) close(logger *zap.SugaredLogger) {
 	sio.connected = false
 }
 
+func (sio *SerialIO) readBytes(logger *zap.SugaredLogger, reader *bufio.Reader) chan []byte {
+	ch := make(chan []byte)
+
+	go func() {
+		for {
+			bytes, err := reader.ReadBytes('\n')
+			if err != nil {
+
+				if sio.deej.Verbose() {
+					logger.Warnw("Failed to read bytes from serial", "error", err, "bytes", bytes)
+				}
+
+				// just ignore the bytes, the read loop will stop after this
+				return
+			}
+
+			if sio.deej.Verbose() {
+				logger.Debugw("Read new bytes", "bytes", bytes)
+			}
+
+			// deliver the bytes to the channel
+			ch <- bytes
+		}
+	}()
+
+	return ch
+}
+
 func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
 	ch := make(chan string)
 
@@ -225,6 +280,105 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) c
 	}()
 
 	return ch
+}
+
+func (sio *SerialIO) handleBytes(logger *zap.SugaredLogger, bytes []byte) {
+
+	var unknown_msg IncomingUnknownMessage
+	err := json.Unmarshal(bytes, &unknown_msg)
+
+	if err != nil {
+		logger.Warnw("Warning, undecodable json!", "json", string(bytes))
+		return
+	}
+
+	switch unknown_msg.Type {
+	case "debug":
+		logger.Debug("(from deej) " + string(bytes))
+	case "volume-update":
+		var vol_update IncomingVolumeUpdate
+		err = json.Unmarshal(bytes, &vol_update)
+		if err != nil {
+			logger.Warnw("Unable to unmarshal json to IncomingVolumeUpdate", "json", string(bytes))
+			break
+		}
+		logger.Infow("Got Volume update", "volume-update", vol_update)
+	default:
+		logger.Warnw("Got unknown message type of "+unknown_msg.Type, "json", string(bytes))
+	}
+
+	// if unknown_msg.Type == "debug" {
+	// }
+	// else if unknown_msg.Type == "volume-update" {
+
+	// }
+
+	return
+	// // update our slider count, if needed - this will send slider move events for all
+	// if numSliders != sio.lastKnownNumSliders {
+	// 	logger.Infow("Detected sliders", "amount", numSliders)
+	// 	sio.lastKnownNumSliders = numSliders
+	// 	sio.currentSliderPercentValues = make([]float32, numSliders)
+
+	// 	// reset everything to be an impossible value to force the slider move event later
+	// 	for idx := range sio.currentSliderPercentValues {
+	// 		sio.currentSliderPercentValues[idx] = -1.0
+	// 	}
+	// }
+
+	// var maxValue int = sio.deej.config.SliderMaximumValue
+	// var minValue int = sio.deej.config.SliderMinimumValue
+	// // for each slider:
+	// moveEvents := []SliderMoveEvent{}
+	// for sliderIdx, stringValue := range splitLine {
+
+	// 	// convert string values to integers ("1023" -> 1023)
+	// 	number, _ := strconv.Atoi(stringValue)
+
+	// 	// turns out the first line could come out dirty sometimes (i.e. "4558|925|41|643|220")
+	// 	// so let's check the first number for correctness just in case
+	// 	if sliderIdx == 0 && number > maxValue {
+	// 		sio.logger.Debugw("Got malformed line from serial, ignoring", "line", line)
+	// 		return
+	// 	}
+
+	// 	// map the value from raw to a "dirty" float between 0 and 1 (e.g. 0.15451...)
+	// 	num := float32(math.Min(math.Max(float64(number-minValue), 0.0), float64(maxValue-minValue)))
+	// 	dirtyFloat := num / float32(maxValue-minValue)
+
+	// 	// normalize it to an actual volume scalar between 0.0 and 1.0 with 2 points of precision
+	// 	normalizedScalar := util.NormalizeScalar(dirtyFloat)
+
+	// 	// if sliders are inverted, take the complement of 1.0
+	// 	if sio.deej.config.InvertSliders {
+	// 		normalizedScalar = 1 - normalizedScalar
+	// 	}
+
+	// 	// check if it changes the desired state (could just be a jumpy raw slider value)
+	// 	if util.SignificantlyDifferent(sio.currentSliderPercentValues[sliderIdx], normalizedScalar, sio.deej.config.NoiseReductionLevel) {
+
+	// 		// if it does, update the saved value and create a move event
+	// 		sio.currentSliderPercentValues[sliderIdx] = normalizedScalar
+
+	// 		moveEvents = append(moveEvents, SliderMoveEvent{
+	// 			SliderID:     sliderIdx,
+	// 			PercentValue: normalizedScalar,
+	// 		})
+
+	// 		if sio.deej.Verbose() {
+	// 			logger.Debugw("Slider moved", "event", moveEvents[len(moveEvents)-1])
+	// 		}
+	// 	}
+	// }
+
+	// // deliver move events if there are any, towards all potential consumers
+	// if len(moveEvents) > 0 {
+	// 	for _, consumer := range sio.sliderMoveConsumers {
+	// 		for _, moveEvent := range moveEvents {
+	// 			consumer <- moveEvent
+	// 		}
+	// 	}
+	// }
 }
 
 func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
